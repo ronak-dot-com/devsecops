@@ -1,0 +1,236 @@
+name: Terraform + Deploy DevSecOps Portal
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "Choose Action"
+        required: true
+        type: choice
+        options:
+          - apply
+          - destroy
+
+permissions:
+  id-token: write
+  contents: write
+
+jobs:
+
+  terraform:
+    runs-on: ubuntu-latest
+
+    outputs:
+      ec2_ip: ${{ steps.ec2.outputs.ec2_ip }}
+
+    steps:
+
+      # =========================================
+      # CHECKOUT CODE
+      # =========================================
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      # =========================================
+      # CONFIGURE AWS OIDC
+      # =========================================
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v4
+
+        with:
+          role-to-assume: ${{ secrets.OIDC }}
+          aws-region: ap-south-1
+
+      # =========================================
+      # SETUP TERRAFORM
+      # =========================================
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+
+      # =========================================
+      # TERRAFORM INIT
+      # =========================================
+      - name: Terraform Init
+        working-directory: terraform
+
+        run: |
+          terraform init
+
+      # =========================================
+      # TERRAFORM VALIDATE
+      # =========================================
+      - name: Terraform Validate
+        working-directory: terraform
+
+        run: |
+          terraform validate
+
+      # =========================================
+      # TERRAFORM PLAN
+      # =========================================
+      - name: Terraform Plan
+        working-directory: terraform
+
+        run: |
+          terraform plan
+
+      # =========================================
+      # TERRAFORM APPLY
+      # =========================================
+      - name: Terraform Apply
+        if: ${{ github.event.inputs.action == 'apply' }}
+
+        working-directory: terraform
+
+        run: |
+          terraform apply -auto-approve
+
+      # =========================================
+      # GET EC2 PUBLIC IP
+      # =========================================
+      - name: Get EC2 Public IP
+        if: ${{ github.event.inputs.action == 'apply' }}
+
+        id: ec2
+
+        working-directory: terraform
+
+        run: |
+
+          EC2_IP=$(terraform output -raw ec2_public_ip)
+
+          echo "EC2 Public IP: $EC2_IP"
+
+          echo "ec2_ip=$EC2_IP" >> $GITHUB_OUTPUT
+
+      # =========================================
+      # SAVE TERRAFORM STATE FILE
+      # =========================================
+      - name: Commit Terraform State
+        if: ${{ github.event.inputs.action == 'apply' }}
+
+        run: |
+
+          git config --global user.name "github-actions"
+
+          git config --global user.email "github-actions@github.com"
+
+          git add terraform/terraform.tfstate || true
+
+          git add terraform/terraform.tfstate.backup || true
+
+          git commit -m "Updated Terraform State File" || echo "No Changes"
+
+          git push
+
+      # =========================================
+      # TERRAFORM DESTROY
+      # =========================================
+      - name: Terraform Destroy
+        if: ${{ github.event.inputs.action == 'destroy' }}
+
+        working-directory: terraform
+
+        run: |
+          terraform destroy -auto-approve
+
+
+
+  deploy:
+    needs: terraform
+
+    if: ${{ github.event.inputs.action == 'apply' }}
+
+    runs-on: ubuntu-latest
+
+    steps:
+
+      # =========================================
+      # WAIT FOR EC2
+      # =========================================
+      - name: Wait For EC2
+        run: sleep 60
+
+      # =========================================
+      # DEPLOY APPLICATION
+      # =========================================
+      - name: Deploy Application To EC2
+        uses: appleboy/ssh-action@v1.0.3
+
+        with:
+          host: ${{ needs.terraform.outputs.ec2_ip }}
+          username: ubuntu
+          key: ${{ secrets.KEY }}
+
+          script: |
+
+            # =========================================
+            # UPDATE UBUNTU
+            # =========================================
+            sudo apt update -y
+
+            # =========================================
+            # INSTALL DOCKER
+            # =========================================
+            sudo apt install docker.io -y
+
+            # =========================================
+            # START DOCKER
+            # =========================================
+            sudo systemctl start docker
+
+            sudo systemctl enable docker
+
+            # =========================================
+            # GIVE DOCKER ACCESS
+            # =========================================
+            sudo usermod -aG docker ubuntu
+
+            # =========================================
+            # INSTALL DOCKER COMPOSE
+            # =========================================
+            sudo apt install docker-compose -y
+
+            # =========================================
+            # REMOVE OLD PROJECT
+            # =========================================
+            rm -rf DevSecOps-UI-Portal
+
+            # =========================================
+            # CLONE REPOSITORY
+            # =========================================
+            git clone https://github.com/SambhavSinghChouhan/DevSecOps-UI-Portal.git
+
+            cd DevSecOps-UI-Portal
+
+            # =========================================
+            # CREATE BACKEND ENV FILE
+            # =========================================
+            cat > backend/.env <<EOF
+            GB_TOKEN=${{ secrets.GB_TOKEN }}
+            OWNER=${{ secrets.OWNER }}
+            REPO=${{ secrets.REPO }}
+            PORT=5000
+            EOF
+
+            # =========================================
+            # CREATE FRONTEND ENV FILE
+            # =========================================
+            cat > frontend/.env.local <<EOF
+            NEXT_PUBLIC_API_URL=http://${{ needs.terraform.outputs.ec2_ip }}:5000
+            EOF
+
+            # =========================================
+            # STOP OLD CONTAINERS
+            # =========================================
+            sudo docker-compose down || true
+
+            # =========================================
+            # BUILD AND START CONTAINERS
+            # =========================================
+            sudo docker-compose up --build -d
+
+            # =========================================
+            # SHOW RUNNING CONTAINERS
+            # =========================================
+            sudo docker ps
